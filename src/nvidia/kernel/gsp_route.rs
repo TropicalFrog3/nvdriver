@@ -272,6 +272,39 @@ static mut MIRRORS: [Mirror; MAX_MIRRORS] = [EMPTY; MAX_MIRRORS];
 /// Hash buckets for non-root mirrors (`0` = empty, else `slot_index + 1`).
 static mut MIRROR_BUCKETS: [u16; MIRROR_BUCKETS_LEN] = [0; MIRROR_BUCKETS_LEN];
 static mut MIRROR_HI: usize = 0;
+/// Internal-eDP displayId masks learned per GPU from successful
+/// NV0073_CTRL_CMD_DP_GET_EDP_DATA replies (only an internal panel
+/// answers that control, so no displayId constant is assumed).
+/// Entries keyed by full gpu id (linear probe from gpu & 7, so ids
+/// colliding on the low bits, e.g. 0x100/0x200, keep separate masks);
+/// entry is (gpu, mask), gpu == u32::MAX = empty.
+static mut INTERNAL_EDP: [(u32, u32); 8] = [(u32::MAX, 0); 8];
+
+fn learn_internal_edp(gpu: u32, display_id: u32) {
+    if display_id == 0 || display_id & (display_id - 1) != 0 {
+        return; // displayIds are single bits
+    }
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(INTERNAL_EDP) };
+    for i in 0..table.len() {
+        let slot = &mut table[((gpu as usize) + i) & 7];
+        if slot.0 == gpu || slot.0 == u32::MAX {
+            if slot.0 != gpu {
+                *slot = (gpu, 0);
+            }
+            slot.1 |= display_id;
+            return;
+        }
+    }
+    // Table full of other GPUs: evict the home slot rather than alias it.
+    let slot = &mut table[(gpu & 7) as usize];
+    *slot = (gpu, display_id);
+}
+
+fn is_internal_edp(gpu: u32, display_id: u32) -> bool {
+    unsafe { &*core::ptr::addr_of!(INTERNAL_EDP) }
+        .iter()
+        .any(|slot| slot.0 == gpu && slot.1 & display_id != 0)
+}
 
 fn table() -> &'static mut [Mirror; MAX_MIRRORS] {
     unsafe { &mut *core::ptr::addr_of_mut!(MIRRORS) }
@@ -466,6 +499,172 @@ fn scratch(len: usize) -> &'static mut [u8] {
     let b = &mut b[..len.min(4096)];
     fw::zero(b);
     b
+}
+
+/// DP wake controls (ctrl0073dp.h): AUXCH_CTRL, DP_CTRL, MAIN_LINK_CTRL, GET_EDP_DATA.
+const CMD_DP_AUXCH: u32 = 0x0073_1341;
+const CMD_DP_CTRL: u32 = 0x0073_1343;
+const CMD_DP_MAIN_LINK: u32 = 0x0073_1356;
+const CMD_DP_GET_EDP: u32 = 0x0073_1361;
+const ST_NOT_READY: u32 = 0x55;
+
+fn is_dp_wake_cmd(cmd: u32) -> bool {
+    matches!(cmd, CMD_DP_AUXCH | CMD_DP_CTRL | CMD_DP_MAIN_LINK | CMD_DP_GET_EDP)
+}
+
+/// Unconditional eDP wake log (not gated by route trace): one line per step so a
+/// black-panel boot shows exactly where wake sequencing stopped.
+fn wake_log(what: &'static [u8], a: u32, b: u32, c: u32, d: u32) {
+    unsafe {
+        nv_rs_ga10x_note(
+            core::ptr::null_mut(),
+            what.as_ptr(),
+            u64::from(a),
+            u64::from(b),
+            u64::from(c),
+            u64::from(d),
+        );
+    }
+}
+
+/// GET_EDP_DATA on the caller's DispCommon object: `(status, data)`, data bit0 =
+/// panel power on, bit2 = DPCD SET_POWER D3. Transport failure is `Err` so the
+/// wake loop stops instead of re-issuing POWERUP after a timed-out RPC; a
+/// reply that was not copied back is reported NOT_READY, never read as data.
+fn edp_data(
+    g: &mut Ga10xGpu,
+    client: u32,
+    object: u32,
+    sub: u32,
+    display_id: u32,
+) -> Result<(u32, u32), (i32, bool)> {
+    let mut p = [0u8; 12];
+    wr(&mut p, 0, sub);
+    wr(&mut p, 4, display_id);
+    match g.rm_control_copyback_on_error_staged(client, object, CMD_DP_GET_EDP, &mut p) {
+        Ok((0, false)) => Ok((ST_NOT_READY, 0)),
+        Ok((st, _)) => Ok((st, rd(&p, 8))),
+        Err(e) => Err(e),
+    }
+}
+
+/// Host-synthesized eDP wake, run in place of forwarding a MAIN_LINK POWERUP for a
+/// learned internal eDP whose panel reports off/D3. Stock modeset issues no D0 write
+/// on head attach -- it expects RM to restore LCD power inside POWERUP -- and under
+/// nvdriver that restore does not happen (POWERUP NOT_READY or success without
+/// effect, panel stays D3, link-training AUX NOT_READY). So do here what stock
+/// DPMS-on does in modeset (`setPanelPowerParams(on, on)`): POWERUP, explicit
+/// DPCD SET_POWER (0x600) = D0 over DP AUX, settle, re-check GET_EDP_DATA;
+/// bounded retries with escalating pacing (~1.5 s worst case) because AUX may
+/// itself be NOT_READY until main-link power settles. Returns the status to
+/// report for the caller's POWERUP. All RPCs go through the same staged
+/// rm_control path under the RM API node lock the caller already holds; no
+/// re-entry into route dispatch, so no recursion.
+#[inline(never)]
+fn edp_wake_powerup(
+    g: &mut Ga10xGpu,
+    client: u32,
+    object: u32,
+    params: &mut [u8],
+) -> Result<(u32, bool), (i32, bool)> {
+    let sub = rd(params, 0);
+    let display_id = rd(params, 4);
+    let mut last = ST_NOT_READY;
+    // Once any wake mutation (POWERUP/AUX D0) has been issued, a later
+    // transport error must report published=true even if that RPC itself
+    // was not published, so the outer router never redispatches the
+    // original POWERUP on top of a half-run wake sequence.
+    let mut mutated = false;
+    for attempt in 0..6u32 {
+        // POWERUP exactly as the caller sent it.
+        let mut up = [0u8; 12];
+        fw::copy(&mut up, &params[..12]);
+        match g.rm_control_copyback_on_error_staged(client, object, CMD_DP_MAIN_LINK, &mut up) {
+            Ok((st, _)) => {
+                last = st;
+                mutated = true;
+            }
+            Err((e, _)) if mutated => return Err((e, true)),
+            Err(e) => return Err(e),
+        }
+        wake_log(
+            b"edp wake POWERUP (attempt, displayId, status, 0)\0",
+            attempt,
+            display_id,
+            last,
+            0,
+        );
+        if last == ST_TIMEOUT {
+            // Ambiguous completion: POWERUP may still land. No follow-on
+            // AUX mutation or another POWERUP until state is reconciled
+            // by a later caller control.
+            return Ok((ST_TIMEOUT, true));
+        }
+        // DPCD SET_POWER D0: AUX write cmd=8 (AUX type, write), addr 0x600, 1 byte.
+        let mut aux = [0u8; 48];
+        wr(&mut aux, 0, sub);
+        wr(&mut aux, 4, display_id);
+        wr(&mut aux, 12, 8);
+        wr(&mut aux, 16, 0x600);
+        aux[20] = 1;
+        wr(&mut aux, 36, 0); // size is len-1 (zero-based) for AUXCH
+        let aux_st = match g.rm_control_copyback_on_error_staged(client, object, CMD_DP_AUXCH, &mut aux)
+        {
+            Ok((0, false)) => ST_NOT_READY,
+            Ok((st, _)) => st,
+            Err((e, _)) if mutated => return Err((e, true)),
+            Err(e) => return Err(e),
+        };
+        mutated = true;
+        wake_log(
+            b"edp wake AUX D0 (attempt, status, replyType, retryTimeMs)\0",
+            attempt,
+            aux_st,
+            rd(&aux, 40),
+            rd(&aux, 44),
+        );
+        if aux_st == ST_TIMEOUT {
+            return Ok((ST_TIMEOUT, true));
+        }
+        crate::ga10x_gsp::sleep_us([50_000, 100_000, 200_000, 300_000, 400_000, 500_000][attempt as usize]);
+        let (st, data) = match edp_data(g, client, object, sub, display_id) {
+            Ok(v) => v,
+            Err((e, _)) => return Err((e, true)),
+        };
+        wake_log(
+            b"edp wake GET_EDP_DATA (attempt, status, data, auxStatus)\0",
+            attempt,
+            st,
+            data,
+            aux_st,
+        );
+        if st == ST_TIMEOUT {
+            return Ok((ST_TIMEOUT, true));
+        }
+        if st == 0 && data & 1 != 0 && data & 4 == 0 {
+            wake_log(
+                b"edp wake panel on (attempt, displayId, data, 0)\0",
+                attempt,
+                display_id,
+                data,
+                0,
+            );
+            return Ok((0, true));
+        }
+        if last == 0 {
+            // POWERUP succeeded but panel not confirmed on: never report
+            // success for a panel still off/D3.
+            last = ST_NOT_READY;
+        }
+    }
+    wake_log(
+        b"edp wake failed (displayId, lastStatus, 0, 0)\0",
+        display_id,
+        last,
+        0,
+        0,
+    );
+    Ok((last, true))
 }
 
 /// Returns `true` when a staged GSP-RM RPC result is ambiguous (post-publication transport/wait
@@ -682,6 +881,13 @@ fn drop_client(gpu: u32, client: u32) {
 /// is not aliased; pass `None` only when no `Node` borrow is active.
 pub(crate) fn forget_gpu(gpu: u32, gpu_nice: Option<&mut nv_rs_core::gpu_nice::GpuNiceTable>) {
     purge_deferred_kcbs_gpu(gpu);
+    {
+        for slot in unsafe { &mut *core::ptr::addr_of_mut!(INTERNAL_EDP) } {
+            if slot.0 == gpu {
+                *slot = (u32::MAX, 0);
+            }
+        }
+    }
     for i in 0..MAX_MEM_MAPPERS {
         let mm = mem_mappers()[i];
         if mm.used && mm.gpu == gpu {
@@ -1162,6 +1368,29 @@ pub(crate) fn pre(
     // `0x57`, and cuInit then returns 100.
     if nv_rs_core::rmapi::server::gsp_host_side_control(cmd) {
         return None;
+    }
+    // EXECUTE_ACPI_METHOD (NV0073 0x0073_0120, NV0000 0x0000_0130):
+    // the 40 B parameter block embeds raw caller pointers to the ACPI
+    // method name/arguments/results. Stock CPU-RM executes the method
+    // on the host and never forwards the block flat to GSP-RM (both
+    // commands are in `gsp_pointer_controls` NVP64 lists). The generic
+    // nested-pointer refusal below only fires when `nested` is
+    // populated; a kernel caller (modeset bridge) with an empty nested
+    // block would otherwise pass `validate` and forward raw pointers
+    // into GSP-RM. Answer NOT_SUPPORTED here, unconditionally: host
+    // ACPI display state is instead pushed proactively at init
+    // (mux/brightc sysinfo, DISPLAY_ACPI_SUBSYSTEM_ACTIVATED), so no
+    // caller needs this round-trip for panel bring-up.
+    if matches!(cmd, 0x0073_0120 | 0x0000_0130) {
+        wr(top, 28, ST_NOT_SUPPORTED);
+        trace(
+            b"execute ACPI method host-answered NOT_SUPPORTED (object, command)\0",
+            object,
+            cmd,
+            0,
+            0,
+        );
+        return Some(0);
     }
     let kernel_caller = owner == KERNEL_MODESET_OWNER;
     let has_nice_cap = unsafe { nv_rs_os_capable_admin() || nv_rs_os_capable_nice() };
@@ -2052,7 +2281,69 @@ pub(crate) fn pre(
             return forward_r620_resized_gsp(g, client, object, cmd, target_len, top, params);
         }
     }
-    let r = g.rm_control_with_copyback_staged(client, object, cmd, params);
+    // Host-synthesized eDP wake: stock modeset's powerdownLink() on head
+    // detach sleeps the panel (DPCD 0x600=D3 + lanes=0 powerOff train),
+    // and under nvdriver a later MAIN_LINK POWERUP does not restore panel
+    // power on GA104M (NOT_READY or success without effect, panel stays
+    // D3). A POWERUP for a learned internal eDP whose panel reports
+    // off/D3 therefore runs edp_wake_powerup (POWERUP + AUX D0 + re-check,
+    // bounded retries); panel already on forwards untouched, and DPMS
+    // off/on sequencing is preserved (nothing is suppressed).
+    let r = if cmd == CMD_DP_MAIN_LINK
+        && params.len() >= 12
+        && rd(params, 8) & 1 == 1
+        && is_internal_edp(m.gpu, rd(params, 4))
+    {
+        // Preliminary panel probe: a transport error (or ambiguous
+        // timeout status) must stop dispatch -- sending MAIN_LINK after
+        // a timed-out RPC could double-issue power sequencing. A valid
+        // panel-on reply forwards normally; panel off/D3 runs wake.
+        match edp_data(g, client, object, rd(params, 0), rd(params, 4)) {
+            Err(e) => Err(e),
+            Ok((ST_TIMEOUT, _)) => Ok((ST_TIMEOUT, true)),
+            Ok((0, data)) if data & 1 == 0 || data & 4 != 0 => {
+                edp_wake_powerup(g, client, object, params)
+            }
+            _ => g.rm_control_with_copyback_staged(client, object, cmd, params),
+        }
+    } else if is_dp_wake_cmd(cmd) && params.len() >= 8 && is_internal_edp(m.gpu, rd(params, 4)) {
+        // Copyback-on-error + NOT_READY/BUSY_RETRY pacing for internal-eDP DP
+        // controls: err/retryTimeMs now reach us (and modeset) on failure, and a
+        // transient NOT_READY is retried here with pacing instead of modeset
+        // racing link training with retryTimeMs == 0.
+        let mut saved = [0u8; 48];
+        let saved_len = params.len().min(48);
+        fw::copy(&mut saved[..saved_len], &params[..saved_len]);
+        let mut r = g.rm_control_copyback_on_error_staged(client, object, cmd, params);
+        for attempt in 0..6u32 {
+            let st = match r {
+                Ok((st, _)) => st,
+                Err(_) => break,
+            };
+            if st != ST_NOT_READY && st != ST_BUSY_RETRY {
+                break;
+            }
+            let retry_ms = match cmd {
+                CMD_DP_AUXCH if params.len() >= 48 => rd(params, 44),
+                CMD_DP_CTRL if params.len() >= 28 => rd(params, 20),
+                _ => 0,
+            }
+            .clamp(20, 500);
+            wake_log(
+                b"edp dp pace retry (cmd, attempt, status, retryMs)\0",
+                cmd,
+                attempt,
+                st,
+                retry_ms,
+            );
+            crate::ga10x_gsp::sleep_us(retry_ms * 1000);
+            fw::copy(&mut params[..saved_len], &saved[..saved_len]);
+            r = g.rm_control_copyback_on_error_staged(client, object, cmd, params);
+        }
+        r
+    } else {
+        g.rm_control_with_copyback_staged(client, object, cmd, params)
+    };
     // Remove artificial GeForce 8-session concurrent NVENC limit (`0x2080_8163`, kind 0) when
     // GSP-RM rejects session 9+ with `0x69`, preserving staged fallback for all other outcomes.
     // On `0x69`, GSP-RM does not copy the 4-byte input param back (`copied == false`), so return
@@ -2145,6 +2436,10 @@ pub(crate) fn pre(
     }
     if copied_back {
         answer_cpu_rm_entries(g, cmd, params);
+        if cmd == 0x0073_1361 && params.len() >= 12 {
+            // GET_EDP_DATA answered: params[4] is an internal eDP displayId.
+            learn_internal_edp(m.gpu, rd(params, 4));
+        }
     }
     wr(top, 28, 0);
     Some(0)
