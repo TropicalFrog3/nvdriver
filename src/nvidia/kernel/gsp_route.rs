@@ -439,6 +439,8 @@ static mut MEM_MAPPERS: [MemMapper; MAX_MEM_MAPPERS] = [EMPTY_MEM_MAPPER; MAX_ME
 static mut MM_POOL: [MemMapperNode; MAX_MM_PENDING] = [MemMapperNode::EMPTY; MAX_MM_PENDING];
 
 static mut MM_PENDING_COUNT: u32 = 0;
+/// Mappers with `notification_pending` set; lets the pump skip its 128-slot scan when idle.
+static mut MM_NOTIFICATION_PENDING_COUNT: u32 = 0;
 static mut MM_PUMP_CURSOR: usize = 0;
 
 fn mem_mappers() -> &'static mut [MemMapper; MAX_MEM_MAPPERS] {
@@ -451,6 +453,24 @@ fn mm_pool() -> &'static mut [MemMapperNode; MAX_MM_PENDING] {
 
 fn mm_pending_count() -> &'static mut u32 {
     unsafe { &mut *core::ptr::addr_of_mut!(MM_PENDING_COUNT) }
+}
+
+fn mm_notification_pending_count() -> &'static mut u32 {
+    unsafe { &mut *core::ptr::addr_of_mut!(MM_NOTIFICATION_PENDING_COUNT) }
+}
+
+/// Sets mapper `idx`'s failure-notification flag, keeping the idle-scan counter exact.
+fn set_mm_notification_pending(idx: usize, pending: bool) {
+    let mm = &mut mem_mappers()[idx];
+    if mm.notification_pending != pending {
+        mm.notification_pending = pending;
+        let count = mm_notification_pending_count();
+        *count = if pending {
+            count.saturating_add(1)
+        } else {
+            count.saturating_sub(1)
+        };
+    }
 }
 
 fn mm_push(idx: usize, op: MemMapperNode) -> bool {
@@ -476,6 +496,7 @@ fn drop_mem_mapper(client: u32, object: u32) {
                 || mm.notification.handle == object)
         {
             mm_clear_queue(i);
+            set_mm_notification_pending(i, false);
             mem_mappers()[i] = EMPTY_MEM_MAPPER;
         }
     }
@@ -486,6 +507,7 @@ fn drop_mem_mapper_client(client: u32) {
         let mm = mem_mappers()[i];
         if mm.used && mm.client == client {
             mm_clear_queue(i);
+            set_mm_notification_pending(i, false);
             mem_mappers()[i] = EMPTY_MEM_MAPPER;
         }
     }
@@ -892,6 +914,7 @@ pub(crate) fn forget_gpu(gpu: u32, gpu_nice: Option<&mut nv_rs_core::gpu_nice::G
         let mm = mem_mappers()[i];
         if mm.used && mm.gpu == gpu {
             mm_clear_queue(i);
+            set_mm_notification_pending(i, false);
             mem_mappers()[i] = EMPTY_MEM_MAPPER;
         }
     }
@@ -4596,7 +4619,10 @@ fn drain_mem_mapper(
             .queue
             .apply_op_outcome(mm_pool(), mm_pending_count(), result)
         {
-            mm.notification_pending |= mm.queue.failed_status != 0;
+            let failed = mm.queue.failed_status != 0;
+            if failed {
+                set_mm_notification_pending(idx, true);
+            }
             break;
         }
     }
@@ -4606,7 +4632,7 @@ fn drain_mem_mapper(
 fn fail_mem_mapper(idx: usize, status: u32) {
     let mm = &mut mem_mappers()[idx];
     mm.queue.failed_status = status;
-    mm.notification_pending = true;
+    set_mm_notification_pending(idx, true);
     mm_clear_queue(idx);
 }
 
@@ -4615,6 +4641,7 @@ fn publish_mem_mapper_failure(node: &Node, idx: usize) -> bool {
     let mm = &mut mem_mappers()[idx];
     let client = mm.client;
     let object = mm.object;
+    let was_pending = mm.notification_pending;
     mm.publish_failure(|notification, status| {
         let st = write_mem_mapper_status(node, client, notification, status);
         if st != 0 && st != ST_BUSY_RETRY {
@@ -4628,7 +4655,12 @@ fn publish_mem_mapper_failure(node: &Node, idx: usize) -> bool {
         }
         st
     });
-    mm.notification_pending
+    let now_pending = mm.notification_pending;
+    if was_pending && !now_pending {
+        let count = mm_notification_pending_count();
+        *count = count.saturating_sub(1);
+    }
+    now_pending
 }
 
 fn write_mem_mapper_status(
@@ -4682,6 +4714,10 @@ fn pump_all_mem_mappers(
     gpu_filter: Option<u32>,
     remaining: &mut usize,
 ) -> (bool, bool) {
+    // Idle fast path: no queued mapper ops and no failure notification to publish.
+    if *mm_pending_count() == 0 && *mm_notification_pending_count() == 0 {
+        return (false, false);
+    }
     let mut next_slot = match gpu_filter {
         Some(id) => ga10x::get(id).map_or(0, |gpu| gpu.mem_mapper_next_slot),
         None => unsafe { MM_PUMP_CURSOR },
@@ -5720,7 +5756,8 @@ fn nonstall_action(client: u32, source: u32, ev_idx: u32) -> u32 {
     table
         .iter()
         .find(|e| e.used && e.client == client && e.source == source && e.ev_idx == ev_idx)
-        .map_or(2, |e| e.action)
+        // OpenRM defaults notifyActions[] to DISABLE; userspace enables via SET_NOTIFICATION.
+        .map_or(0, |e| e.action)
 }
 
 fn clear_nonstall_actions_client(client: u32) {
@@ -6719,6 +6756,14 @@ fn poll_semsurf_waiters_and_queue(
     gpu_filter: Option<u32>,
     remaining: &mut usize,
 ) -> (bool, bool) {
+    // Idle fast path (the per-frame 0x00da_0003/4 and IRQ case): nothing to evaluate,
+    // so do not scan mapper slots or waiter tables under the global RM lock.
+    if !node.classes.has_semsurf_waiters()
+        && *mm_pending_count() == 0
+        && *mm_notification_pending_count() == 0
+    {
+        return (false, false);
+    }
     let mut fired_any = false;
     let mut mm_pending = false;
     for _pass in 0..8 {
@@ -7134,9 +7179,6 @@ unsafe fn gpu_events(
                 continue;
             }
             let nidx = e.notify_index & 0xffff;
-            if nonstall_action(e.client, e.source, nidx) == 0 {
-                continue;
-            }
             // 580.196.07 `intrServiceNotificationRecords_IMPL` (`0x22d339..0x22d36d`): on Turing+
             // (`bDefaultNonstallNotify == true`), every engine non-stall interrupt also notifies
             // `NV2080_ENGINE_TYPE_HOST` (`NV2080_NOTIFIERS_FIFO_EVENT_MTHD`, `0x23`).
@@ -7150,6 +7192,9 @@ unsafe fn gpu_events(
                 0
             };
             if fired_bits == 0 {
+                continue;
+            }
+            if nonstall_action(e.client, e.source, nidx) == 0 {
                 continue;
             }
             if e.callback_fn != 0 {
@@ -8392,7 +8437,8 @@ mod tests {
             let mut notifier = [0u8; 16];
             mm.publish_failure(|_, _| ST_BUSY_RETRY);
             assert!(mm.notification_pending);
-            mm.publish_failure(|notification, status| {
+            let was_pending = mm.notification_pending;
+    mm.publish_failure(|notification, status| {
                 assert_eq!((notification.handle, notification.instance), (5, 9));
                 let offset = notification.offset as usize;
                 notifier[offset..offset + 4].copy_from_slice(&status.to_le_bytes());
