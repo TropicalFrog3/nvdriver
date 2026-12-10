@@ -7226,7 +7226,7 @@ unsafe fn gpu_events(
         let engine_nonstall_mask = mask
             & !((1u32 << crate::ga10x_events::SLOT_GSP) | (1u32 << crate::ga10x_events::SLOT_DISP));
         let mut registered = 0u32;
-        if engine_nonstall_mask != 0 && unsafe { *core::ptr::addr_of!(NONSTALL_ACTION_LEN) } != 0 {
+        if engine_nonstall_mask != 0 && *core::ptr::addr_of!(NONSTALL_ACTION_LEN) != 0 {
             for e in events.events.iter().flatten() {
                 if !e.nonstall || e.gpu_id != gpu {
                     continue;
