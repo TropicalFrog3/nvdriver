@@ -1715,8 +1715,8 @@ pub(crate) fn pre(
                         ev_data_words: 0,
                     };
                     let _ = queue_or_defer_kcb(g, m.gpu, cb, &mut kcb_ring_full);
-                } else if let Some(os) = events.os.iter().flatten().find(|o| o.serial == e.record) {
-                    unsafe { nv_rs_rmapi_file_post(os.file) };
+                } else if let Some(os_file) = events.os_file_for_event(e) {
+                    unsafe { nv_rs_rmapi_file_post(os_file) };
                 }
             }
             if kcb_ring_full {
@@ -3180,15 +3180,23 @@ pub(crate) fn post(
             let cmd = rd(top, 8);
             let st = rd(top, 28);
             if matches!(cmd, 0x00da_0003 | 0x00da_0004) && matches!(st, 0 | 0x7b) {
-                let (client, object) = (rd(top, 0), rd(top, 4));
-                if let Some(en) = node.classes.find(client, object) {
-                    if let Some(g) = ga10x::get(en.gpu_id) {
-                        crate::ga10x_events::arm(g);
+                if st == 0 || cmd == 0x00da_0004 {
+                    let (client, object) = (rd(top, 0), rd(top, 4));
+                    if let Some(en) = node.classes.find(client, object) {
+                        if let Some(g) = ga10x::get(en.gpu_id) {
+                            crate::ga10x_events::arm(g);
+                        }
                     }
                 }
+                // Only a semaphore write (SET_VALUE, or a REGISTER_WAITER that updated the value) can
+                // complete other waiters here; a plain registration is completed by the GPU interrupt.
+                let wrote_val = cmd == 0x00da_0004 || (params.len() >= 24 && rd64(params, 16) != 0);
                 let mut remaining = MAX_MM_OPS_PER_DRAIN;
-                let (fired_any, still_waiting) =
-                    poll_semsurf_waiters_and_queue(node, engine, None, &mut remaining);
+                let (fired_any, still_waiting) = if wrote_val {
+                    poll_semsurf_waiters_and_queue(node, engine, None, &mut remaining)
+                } else {
+                    (false, st == 0 && node.classes.needs_semsurf_poll_retry())
+                };
                 // Userspace `nv_rs_rmapi_ioctl` drains `kcb_ring` synchronously right after
                 // releasing `nv_rs_rmapi_lock` (<1 us). Kernel modeset callers (`nvidia-modeset.ko`)
                 // may hold `nvkms_lock` across `nv_rs_modeset_op`, so dispatch `fired_any` via a
@@ -3259,6 +3267,7 @@ pub(crate) fn post(
                                 err(r),
                             );
                             if r == Ok(0) {
+                                clear_nonstall_actions_source(root, object);
                                 disp_instmem_unbind_all(g, root, object);
                                 purge_and_unbind_modeset(Some(g), root, object);
                             }
@@ -5730,43 +5739,72 @@ const EMPTY_NONSTALL_ACTION: NonstallAction = NonstallAction {
 
 static mut NONSTALL_ACTIONS: [NonstallAction; MAX_NONSTALL_ACTIONS] =
     [EMPTY_NONSTALL_ACTION; MAX_NONSTALL_ACTIONS];
+/// Live entries are `NONSTALL_ACTIONS[..NONSTALL_ACTION_LEN]` (swap-remove on
+/// clear/disable), so idle IRQs skip the scan entirely when it is 0.
+static mut NONSTALL_ACTION_LEN: usize = 0;
 
 fn set_nonstall_action(client: u32, source: u32, ev_idx: u32, action: u32) {
     let table = unsafe { &mut *core::ptr::addr_of_mut!(NONSTALL_ACTIONS) };
-    if let Some(slot) = table
-        .iter_mut()
-        .find(|e| e.used && e.client == client && e.source == source && e.ev_idx == ev_idx)
+    let len = unsafe { &mut *core::ptr::addr_of_mut!(NONSTALL_ACTION_LEN) };
+    if let Some(idx) = table[..*len]
+        .iter()
+        .position(|e| e.client == client && e.source == source && e.ev_idx == ev_idx)
     {
-        slot.action = action;
+        if action == 0 {
+            *len -= 1;
+            table[idx] = table[*len];
+            table[*len] = EMPTY_NONSTALL_ACTION;
+        } else {
+            table[idx].action = action;
+        }
         return;
     }
-    if let Some(slot) = table.iter_mut().find(|e| !e.used) {
-        *slot = NonstallAction {
+    if action != 0 && *len < MAX_NONSTALL_ACTIONS {
+        table[*len] = NonstallAction {
             used: true,
             client,
             source,
             ev_idx,
             action,
         };
+        *len += 1;
     }
 }
 
 fn nonstall_action(client: u32, source: u32, ev_idx: u32) -> u32 {
+    let len = unsafe { *core::ptr::addr_of!(NONSTALL_ACTION_LEN) };
+    if len == 0 {
+        return 0;
+    }
     let table = unsafe { &*core::ptr::addr_of!(NONSTALL_ACTIONS) };
-    table
+    table[..len]
         .iter()
-        .find(|e| e.used && e.client == client && e.source == source && e.ev_idx == ev_idx)
+        .find(|e| e.client == client && e.source == source && e.ev_idx == ev_idx)
         // OpenRM defaults notifyActions[] to DISABLE; userspace enables via SET_NOTIFICATION.
         .map_or(0, |e| e.action)
 }
 
-fn clear_nonstall_actions_client(client: u32) {
+fn clear_nonstall_actions(client: u32, source: Option<u32>) {
     let table = unsafe { &mut *core::ptr::addr_of_mut!(NONSTALL_ACTIONS) };
-    for e in table.iter_mut() {
-        if e.used && e.client == client {
-            *e = EMPTY_NONSTALL_ACTION;
+    let len = unsafe { &mut *core::ptr::addr_of_mut!(NONSTALL_ACTION_LEN) };
+    let mut i = 0usize;
+    while i < *len {
+        if table[i].client == client && source.is_none_or(|src| table[i].source == src) {
+            *len -= 1;
+            table[i] = table[*len];
+            table[*len] = EMPTY_NONSTALL_ACTION;
+        } else {
+            i += 1;
         }
     }
+}
+
+fn clear_nonstall_actions_client(client: u32) {
+    clear_nonstall_actions(client, None);
+}
+
+fn clear_nonstall_actions_source(client: u32, source: u32) {
+    clear_nonstall_actions(client, Some(source));
 }
 
 const DEFERRED_KCB_CAP: usize = 256;
@@ -5796,29 +5834,46 @@ const EMPTY_DEFERRED_KCB: DeferredKernelCb = DeferredKernelCb {
 
 static mut DEFERRED_KCBS: [DeferredKernelCb; DEFERRED_KCB_CAP] =
     [EMPTY_DEFERRED_KCB; DEFERRED_KCB_CAP];
+/// Number of used entries in `DEFERRED_KCBS`, so idle IRQs skip the scan.
+static mut DEFERRED_KCB_COUNT: usize = 0;
+
+fn deferred_kcb_count() -> &'static mut usize {
+    unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCB_COUNT) }
+}
 
 /// True if any deferred kernel callbacks are waiting for `gpu`.
 pub(crate) fn has_deferred_kcbs(gpu: u32) -> bool {
+    if *deferred_kcb_count() == 0 {
+        return false;
+    }
     let buf = unsafe { &*core::ptr::addr_of!(DEFERRED_KCBS) };
     buf.iter().any(|s| s.used && s.gpu == gpu)
 }
 
 /// Drops deferred kernel callbacks for `(client, h_event)` (or all for `client` if `h_event == 0`).
 fn purge_deferred_kcbs(client: u32, h_event: u32) {
+    if *deferred_kcb_count() == 0 {
+        return;
+    }
     let buf = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCBS) };
     for slot in buf.iter_mut() {
         if slot.used && slot.cb.client == client && (h_event == 0 || slot.cb.h_event == h_event) {
             slot.used = false;
+            *deferred_kcb_count() = deferred_kcb_count().saturating_sub(1);
         }
     }
 }
 
 /// Drops all deferred kernel callbacks for `gpu` on GPU teardown.
 fn purge_deferred_kcbs_gpu(gpu: u32) {
+    if *deferred_kcb_count() == 0 {
+        return;
+    }
     let buf = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCBS) };
     for slot in buf.iter_mut() {
         if slot.used && slot.gpu == gpu {
             slot.used = false;
+            *deferred_kcb_count() = deferred_kcb_count().saturating_sub(1);
         }
     }
 }
@@ -5826,11 +5881,15 @@ fn purge_deferred_kcbs_gpu(gpu: u32) {
 /// Attempts to flush deferred kernel callbacks for `gpu` into `g.ev.kcb_ring`.
 /// Returns `true` if all deferred callbacks for `gpu` were queued, or `false` if the ring filled.
 fn flush_deferred_kcbs(g: &crate::ga10x::Ga10xGpu, gpu: u32) -> bool {
+    if *deferred_kcb_count() == 0 {
+        return true;
+    }
     let buf = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCBS) };
     for slot in buf.iter_mut() {
         if slot.used && slot.gpu == gpu {
             if g.ev.queue_kernel_cb(slot.cb) {
                 slot.used = false;
+                *deferred_kcb_count() = deferred_kcb_count().saturating_sub(1);
             } else {
                 return false;
             }
@@ -5864,6 +5923,7 @@ fn defer_kcb(gpu: u32, cb: crate::ga10x_events::PendingKernelCb) -> bool {
             gpu,
             cb,
         };
+        *deferred_kcb_count() += 1;
         true
     } else {
         false
@@ -6770,7 +6830,7 @@ fn poll_semsurf_waiters_and_queue(
         let (mm_sig, pend) = pump_all_mem_mappers(node, engine, gpu_filter, remaining);
         mm_pending = pend;
         let mut pass_fired = false;
-        loop {
+        while node.classes.has_semsurf_waiters() {
             let mut min_free = 8usize;
             ga10x::each_active(|g| {
                 if gpu_filter.is_none_or(|id| id == g.gpu_id) {
@@ -6822,11 +6882,17 @@ fn poll_semsurf_waiters_and_queue(
     if mm_pending {
         mm_pending = rearm_mem_mapper_thresholds(node);
     }
-    (fired_any, node.classes.has_semsurf_waiters() || mm_pending)
+    (
+        fired_any,
+        node.classes.needs_semsurf_poll_retry() || mm_pending,
+    )
 }
 
 #[inline(never)]
 fn rearm_mem_mapper_thresholds(node: &mut Node) -> bool {
+    if *mm_pending_count() == 0 && *mm_notification_pending_count() == 0 {
+        return false;
+    }
     let mut pending = false;
     for i in 0..MAX_MEM_MAPPERS {
         let mm = mem_mappers()[i];
@@ -6893,7 +6959,7 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
                 poll_semsurf_waiters_and_queue(node, engine, None, &mut remaining)
             })
         };
-        waiting
+        waiting || node.classes.channels.has_pending_xid_notifications()
     } else {
         false
     };
@@ -6969,15 +7035,9 @@ unsafe fn gpu_events(
             return 0;
         }
         let node = &mut *(node as *mut Node);
-        let (_, still_waiting) = crate::rmapi_node::with_live_engines_locked(|engine| {
+        let _ = crate::rmapi_node::with_live_engines_locked(|engine| {
             poll_semsurf_waiters_and_queue(node, engine, Some(gpu), remaining)
         });
-        if still_waiting {
-            unsafe extern "C" {
-                fn nv_rs_rmapi_engine_events_later();
-            }
-            nv_rs_rmapi_engine_events_later();
-        }
         let events = &node.classes.events;
         let mut kcb_ring_full = false;
         if let Some(g) = ga10x::get(gpu) {
@@ -7027,10 +7087,8 @@ unsafe fn gpu_events(
                                     u64::from(pe.status),
                                 );
                             }
-                        } else if let Some(os) =
-                            events.os.iter().flatten().find(|o| o.serial == e.record)
-                        {
-                            nv_rs_rmapi_file_post(os.file);
+                        } else if let Some(os_file) = events.os_file_for_event(e) {
+                            nv_rs_rmapi_file_post(os_file);
                         }
                     }
                 }
@@ -7102,10 +7160,8 @@ unsafe fn gpu_events(
                                     }
                                     requeue_disp = true;
                                 }
-                            } else if let Some(os) =
-                                events.os.iter().flatten().find(|o| o.serial == e.record)
-                            {
-                                nv_rs_rmapi_file_post(os.file);
+                            } else if let Some(os_file) = events.os_file_for_event(e) {
+                                nv_rs_rmapi_file_post(os_file);
                             }
                         }
                         if is_disp_obj && win_sem != 0 && nidx == 2 {
@@ -7125,10 +7181,8 @@ unsafe fn gpu_events(
                                     g.ev.requeue_win_sem(win_sem);
                                     requeue_disp = true;
                                 }
-                            } else if let Some(os) =
-                                events.os.iter().flatten().find(|o| o.serial == e.record)
-                            {
-                                nv_rs_rmapi_file_post(os.file);
+                            } else if let Some(os_file) = events.os_file_for_event(e) {
+                                nv_rs_rmapi_file_post(os_file);
                             }
                         }
                         if is_disp_obj && any_rg_sem && nidx == 1 {
@@ -7156,10 +7210,8 @@ unsafe fn gpu_events(
                                             g.ev.requeue_rg_sem(head, 1 << sem_idx);
                                             requeue_disp = true;
                                         }
-                                    } else if let Some(os) =
-                                        events.os.iter().flatten().find(|o| o.serial == e.record)
-                                    {
-                                        nv_rs_rmapi_file_post(os.file);
+                                    } else if let Some(os_file) = events.os_file_for_event(e) {
+                                        nv_rs_rmapi_file_post(os_file);
                                     }
                                 }
                             }
@@ -7174,48 +7226,57 @@ unsafe fn gpu_events(
         let engine_nonstall_mask = mask
             & !((1u32 << crate::ga10x_events::SLOT_GSP) | (1u32 << crate::ga10x_events::SLOT_DISP));
         let mut registered = 0u32;
-        for e in events.events.iter().flatten() {
-            if !e.nonstall || e.gpu_id != gpu {
-                continue;
-            }
-            let nidx = e.notify_index & 0xffff;
-            // 580.196.07 `intrServiceNotificationRecords_IMPL` (`0x22d339..0x22d36d`): on Turing+
-            // (`bDefaultNonstallNotify == true`), every engine non-stall interrupt also notifies
-            // `NV2080_ENGINE_TYPE_HOST` (`NV2080_NOTIFIERS_FIFO_EVENT_MTHD`, `0x23`).
-            let fired_bits = if nidx == 0x23 {
-                registered += 1;
-                engine_nonstall_mask
-            } else if let Some(slot) = crate::ga10x_events::slot_of_notifier(nidx) {
-                registered += 1;
-                mask & (1 << slot)
-            } else {
-                0
-            };
-            if fired_bits == 0 {
-                continue;
-            }
-            if nonstall_action(e.client, e.source, nidx) == 0 {
-                continue;
-            }
-            if e.callback_fn != 0 {
-                if let Some(g) = ga10x::get(gpu) {
-                    let cb = crate::ga10x_events::PendingKernelCb {
-                        client: e.client,
-                        class: e.class,
-                        h_event: e.handle,
-                        data: 0,
-                        status: 0,
-                        callback_fn: e.callback_fn,
-                        callback_arg: e.callback_arg,
-                        ev_data: [0, 0],
-                        ev_data_words: 0,
-                    };
-                    if !queue_or_defer_kcb(g, gpu, cb, &mut kcb_ring_full) {
-                        g.ev.requeue_pending(fired_bits);
-                    }
+        if engine_nonstall_mask != 0 && unsafe { *core::ptr::addr_of!(NONSTALL_ACTION_LEN) } != 0 {
+            for e in events.events.iter().flatten() {
+                if !e.nonstall || e.gpu_id != gpu {
+                    continue;
                 }
-            } else if let Some(os) = events.os.iter().flatten().find(|o| o.serial == e.record) {
-                nv_rs_rmapi_file_post(os.file);
+                let nidx = e.notify_index & 0xffff;
+                // 580.196.07 `intrServiceNotificationRecords_IMPL` (`0x22d339..0x22d36d`): on Turing+
+                // (`bDefaultNonstallNotify == true`), every engine non-stall interrupt also notifies
+                // `NV2080_ENGINE_TYPE_HOST` (`NV2080_NOTIFIERS_FIFO_EVENT_MTHD`, `0x23`).
+                let fired_bits = if nidx == 0x23 {
+                    engine_nonstall_mask
+                } else if let Some(slot) = crate::ga10x_events::slot_of_notifier(nidx) {
+                    mask & (1 << slot)
+                } else {
+                    0
+                };
+                if fired_bits == 0 {
+                    continue;
+                }
+                let action = nonstall_action(e.client, e.source, nidx);
+                if action == 0 {
+                    continue;
+                }
+                registered += 1;
+                let mut notified = false;
+                if e.callback_fn != 0 {
+                    if let Some(g) = ga10x::get(gpu) {
+                        let cb = crate::ga10x_events::PendingKernelCb {
+                            client: e.client,
+                            class: e.class,
+                            h_event: e.handle,
+                            data: 0,
+                            status: 0,
+                            callback_fn: e.callback_fn,
+                            callback_arg: e.callback_arg,
+                            ev_data: [0, 0],
+                            ev_data_words: 0,
+                        };
+                        if queue_or_defer_kcb(g, gpu, cb, &mut kcb_ring_full) {
+                            notified = true;
+                        } else {
+                            g.ev.requeue_pending(fired_bits);
+                        }
+                    }
+                } else if let Some(os_file) = events.os_file_for_event(e) {
+                    nv_rs_rmapi_file_post(os_file);
+                    notified = true;
+                }
+                if notified && action == 1 {
+                    set_nonstall_action(e.client, e.source, nidx, 0);
+                }
             }
         }
         if kcb_ring_full {
@@ -8438,7 +8499,8 @@ mod tests {
             mm.publish_failure(|_, _| ST_BUSY_RETRY);
             assert!(mm.notification_pending);
             let was_pending = mm.notification_pending;
-    mm.publish_failure(|notification, status| {
+            assert!(was_pending);
+            mm.publish_failure(|notification, status| {
                 assert_eq!((notification.handle, notification.instance), (5, 9));
                 let offset = notification.offset as usize;
                 notifier[offset..offset + 4].copy_from_slice(&status.to_le_bytes());
